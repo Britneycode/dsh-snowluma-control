@@ -1,6 +1,6 @@
 {
   "name": "dsh-snowluma-control",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "DSH 插件：设置页一键启停 SnowLuma QQ 机器人。One-click start/stop/restart for the SnowLuma QQ bot process, with log-driven WebUI & OneBot readiness in the settings panel.",
   "type": "module",
   "main": "./lib/index.js",
