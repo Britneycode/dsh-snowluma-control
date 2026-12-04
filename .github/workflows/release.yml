@@ -1,0 +1,112 @@
+# 发版：push 到 main 且 package.json 变更时，自动建 tag / GitHub Release 并发布 npm。
+# 自动 Release 的正文取 CHANGELOG.md 里「- vX.Y.Z」那一段。
+# 首版（0.1.0）已手动发布；从下一版起走 npm 受信任发布（OIDC，免长期 token）。
+name: release
+on:
+  push:
+    branches: [main]
+    paths: [package.json, .github/workflows/release.yml]
+  workflow_dispatch:
+# 连推多个版本号提交时旧 run 直接取消（发版步骤幂等，取消安全）
+concurrency:
+  group: release
+  cancel-in-progress: true
+permissions:
+  contents: write
+  id-token: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: 版本号
+        id: v
+        run: |
+          VER=$(node -p "require('./package.json').version")
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://registry.npmjs.org/dsh-snowluma-control/$VER?check=${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-version")
+          case "$CODE" in 200|404) ;; *) echo "::error::查询 npm 版本失败（HTTP $CODE）"; exit 1 ;; esac
+          if git rev-parse -q --verify "refs/tags/v$VER" >/dev/null; then
+            if [ "$CODE" = 200 ]; then
+              echo "skip=1" >> "$GITHUB_OUTPUT"
+              echo "tag v$VER 和 npm 版本均已存在，跳过"
+              exit 0
+            fi
+            TAG_SHA=$(git rev-parse "refs/tags/v$VER^{commit}")
+            if [ "$TAG_SHA" != "$GITHUB_SHA" ]; then
+              echo "::error::tag v$VER 指向 $TAG_SHA，与当前提交不同；不能用当前代码补发 npm"
+              exit 1
+            fi
+            echo "existing_tag=1" >> "$GITHUB_OUTPUT"
+            echo "tag 已存在但 npm 缺失，等待手动 Release 后补发"
+            exit 0
+          fi
+          if [ "$CODE" = 200 ]; then
+            echo "::error::npm 已有 $VER，但 tag 不存在；请人工核对，不能重新创建 tag"
+            exit 1
+          fi
+      - name: 正文
+        if: steps.v.outputs.skip != '1' && steps.v.outputs.existing_tag != '1'
+        run: |
+          VER='${{ steps.v.outputs.ver }}'
+          awk -v head="- v$VER" '
+            index($0, head) == 1 { on = 1; sub(/——$/, ""); print; next }
+            on && /^- / { exit }
+            on { sub(/^  /, ""); print }
+          ' CHANGELOG.md > /tmp/notes.md
+          test -s /tmp/notes.md || { echo "CHANGELOG 里没找到 - v$VER"; exit 1; }
+          cat /tmp/notes.md
+      - name: 打 tag + 建 Release
+        if: steps.v.outputs.skip != '1' && steps.v.outputs.existing_tag != '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER='${{ steps.v.outputs.ver }}'
+          TITLE="v$VER"
+          gh release create "v$VER" --target "$GITHUB_SHA" --title "$TITLE" --notes-file /tmp/notes.md
+      - name: 等待已有标签的 Release
+        if: steps.v.outputs.skip != '1' && steps.v.outputs.existing_tag == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          VER='${{ steps.v.outputs.ver }}'
+          for attempt in $(seq 1 24); do
+            DRAFT=$(gh release view "v$VER" --json isDraft --jq '.isDraft' 2>/dev/null || true)
+            if [ "$DRAFT" = false ]; then exit 0; fi
+            sleep 5
+          done
+          echo "::error::未等到已发布的 GitHub Release v$VER；完成 Release 后重跑此 workflow"
+          exit 1
+      - name: 准备支持受信任发布的 Node / npm
+        if: steps.v.outputs.skip != '1'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 升级 npm CLI（受信任发布要求 >=11.5.1）
+        if: steps.v.outputs.skip != '1'
+        run: npm install -g npm@latest && npm --version
+      - name: npm publish
+        if: steps.v.outputs.skip != '1'
+        run: |
+          VER='${{ steps.v.outputs.ver }}'
+          CODE=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 20 "https://registry.npmjs.org/dsh-snowluma-control/$VER?check=${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}-publish")
+          if [ "$CODE" = "200" ]; then
+            echo "registry 里已有 $VER，跳过 publish"
+            exit 0
+          fi
+          if [ "$CODE" != "404" ]; then
+            echo "::error::查询 npm 版本失败（HTTP $CODE），不发布"
+            exit 1
+          fi
+          if [ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" ]; then
+            echo "::error::缺少 GitHub Actions OIDC 环境（请确认 workflow 已配置 id-token: write 并在 npm 绑定受信任发布）"
+            exit 1
+          fi
+          npm publish --provenance
+      - name: 校验四环
+        if: steps.v.outputs.skip != '1'
+        timeout-minutes: 35
+        run: |
+          node scripts/check-rings.mjs '${{ steps.v.outputs.ver }}' "$GITHUB_SHA" --wait 900

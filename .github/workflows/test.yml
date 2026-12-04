@@ -1,0 +1,43 @@
+# 测试：每次 push 到 main、每个 PR 都跑 node --test。
+# 本插件用 Windows API（taskkill / powershell / where），ubuntu 上跑不了，
+# 所以 runner 用 windows-latest。测试基线见 RUNBOOK.md。
+name: test
+on:
+  push:
+    branches: [main]
+    paths-ignore: ['**.md', 'docs/**']
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  npm-test:
+    runs-on: windows-latest
+    concurrency:
+      group: test-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: 判断是否纯文档改动（PR）
+        if: github.event_name == 'pull_request'
+        id: docs
+        shell: bash
+        run: |
+          git fetch --unshallow origin ${{ github.base_ref }} 2>/dev/null || git fetch origin ${{ github.base_ref }}
+          BASE=$(git merge-base HEAD origin/${{ github.base_ref }})
+          if [ -z "$BASE" ]; then echo "取不到与 ${{ github.base_ref }} 的共同祖先"; exit 1; fi
+          CODE=$(git diff --name-only "$BASE" HEAD -- . ':(exclude)**.md' ':(exclude)docs/**')
+          if [ -z "$CODE" ]; then echo "only=1" >> "$GITHUB_OUTPUT"; echo "纯文档改动，跳过测试"; else echo "有代码改动"; fi
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: 语法检查（lib）
+        if: steps.docs.outputs.only != '1'
+        shell: bash
+        run: |
+          for f in lib/*.js; do node --check "$f" || exit 1; done
+          echo "lib 语法 ok"
+      - name: 全量测试
+        if: steps.docs.outputs.only != '1'
+        run: node --test
